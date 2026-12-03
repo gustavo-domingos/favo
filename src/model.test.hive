@@ -1,0 +1,68 @@
+import ./model
+
+func sample(status: Str, resolvedAt: Int): Result<model.Issue, hive.json.JsonError> {
+	return model.Issue.decode(`
+		\{"id": 7, "projectId": 1, "number": 7, "title": "Corrigir login", "description": "",
+		 "kind": "bug", "status": "{status}", "priority": "high", "assigneeId": 2, "reporterId": 1,
+		 "points": 3, "labels": "auth", "dueDate": "2026-12-20", "position": 0,
+		 "createdAt": 1, "updatedAt": 1, "resolvedAt": {resolvedAt}}
+	`, hive.json.codec())
+}
+
+test "project keys are short capitals" {
+	assert model.isProjectKey("FAV")
+	assert model.isProjectKey("WEB2")
+	assert model.isProjectKey("fav") == false
+	assert model.isProjectKey("F") == false
+	assert model.isProjectKey("2FA") == false
+	assert model.isProjectKey("TOOLONG") == false
+}
+
+test "a due date is a day or nothing" {
+	assert model.isDay("")
+	assert model.isDay("2026-12-31")
+	assert model.isDay("31/12/2026") == false
+}
+
+test "a draft fills what the browser left out" {
+	decoded := model.IssueDraft.decode("\{\"title\": \"Nova tela\"}", hive.json.codec())
+	mut Str status = ""
+	if decoded is Result.Ok(draft) {
+		status = "{draft.kind}/{draft.status}/{draft.priority}"
+	}
+	assert status == "task/todo/medium"
+}
+
+test "a draft with an unknown status is refused" {
+	decoded := model.IssueDraft.decode("\{\"title\": \"x\", \"status\": \"limbo\"}", hive.json.codec())
+	assert decoded is Result.Error(_)
+}
+
+test "a draft with a blank title is refused" {
+	decoded := model.IssueDraft.decode("\{\"title\": \"   \"}", hive.json.codec())
+	assert decoded is Result.Error(_)
+}
+
+test "an issue is resolved exactly while it is done" {
+	assert sample("done", 99) is Result.Ok(_)
+	assert sample("done", 0) is Result.Error(_)
+	assert sample("doing", 99) is Result.Error(_)
+	assert sample("doing", 0) is Result.Ok(_)
+}
+
+test "reaching done stamps the time, staying keeps it, leaving clears it" {
+	assert model.resolvedAt("doing", 0, "done", 500) == 500
+	assert model.resolvedAt("done", 200, "done", 500) == 200
+	assert model.resolvedAt("done", 200, "review", 500) == 0
+}
+
+test "an edit records the fields it changed" {
+	mut Str[dyn] fields = []
+	if sample("todo", 0) is Result.Ok(issue) {
+		draft := model.IssueDraft("Corrigir login no Safari", "", "bug", "doing", "high", 3, 3, "auth", "2026-12-20")
+		for each change in model.changes(issue, draft) {
+			append(fields, change.field)
+		}
+	}
+	assert join(fields, ",") == "title,status,assignee"
+}

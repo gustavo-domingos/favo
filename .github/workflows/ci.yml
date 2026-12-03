@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  HIVE_VERSION: v0.5.4
+  HIVE_SHA256: 7217cdb5188c9f962cd6e76419e5b77d8ee7bb6dc5af51f57880a7ef22a23d30
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Install Hive
+        run: |
+          curl -fsSL -o hive "https://github.com/hive-land/hive/releases/download/${HIVE_VERSION}/hivec-linux-amd64"
+          echo "${HIVE_SHA256}  hive" | sha256sum -c -
+          chmod +x hive
+          sudo mv hive /usr/local/bin/hive
+          hive version
+
+      - name: Check types and prove laws
+        run: hive check main.hive
+
+      - name: Test
+        run: |
+          hive test src/model.test.hive
+          hive test api.test.hive
+
+      - name: Build
+        run: hive build main.hive

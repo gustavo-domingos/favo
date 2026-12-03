@@ -1,0 +1,236 @@
+// Every statement Favo sends to SQLite. Each one is a `query`: its values are
+// bound, never spliced, and its columns are checked against the row type it
+// answers with — which also runs that type's laws on every row read.
+
+import ./model
+
+// ---------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------
+
+query createProjects(): void {
+	CREATE TABLE IF NOT EXISTS projects (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		"key" TEXT NOT NULL UNIQUE,
+		name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '',
+		color TEXT NOT NULL,
+		issueSeq INTEGER NOT NULL DEFAULT 0,
+		createdAt INTEGER NOT NULL
+	)
+}
+
+query createMembers(): void {
+	CREATE TABLE IF NOT EXISTS members (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		email TEXT NOT NULL DEFAULT '',
+		color TEXT NOT NULL,
+		createdAt INTEGER NOT NULL
+	)
+}
+
+query createIssues(): void {
+	CREATE TABLE IF NOT EXISTS issues (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		projectId INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+		number INTEGER NOT NULL,
+		title TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '',
+		kind TEXT NOT NULL,
+		status TEXT NOT NULL,
+		priority TEXT NOT NULL,
+		assigneeId INTEGER NOT NULL DEFAULT 0,
+		reporterId INTEGER NOT NULL DEFAULT 0,
+		points INTEGER NOT NULL DEFAULT 0,
+		labels TEXT NOT NULL DEFAULT '',
+		dueDate TEXT NOT NULL DEFAULT '',
+		position INTEGER NOT NULL DEFAULT 0,
+		createdAt INTEGER NOT NULL,
+		updatedAt INTEGER NOT NULL,
+		resolvedAt INTEGER NOT NULL DEFAULT 0,
+		UNIQUE (projectId, number)
+	)
+}
+
+query indexIssues(): void {
+	CREATE INDEX IF NOT EXISTS issuesByColumn ON issues (projectId, status, position)
+}
+
+query createComments(): void {
+	CREATE TABLE IF NOT EXISTS comments (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		issueId INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+		authorId INTEGER NOT NULL,
+		body TEXT NOT NULL,
+		createdAt INTEGER NOT NULL
+	)
+}
+
+query indexComments(): void {
+	CREATE INDEX IF NOT EXISTS commentsByIssue ON comments (issueId)
+}
+
+query createActivity(): void {
+	CREATE TABLE IF NOT EXISTS activity (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		issueId INTEGER NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+		actorId INTEGER NOT NULL,
+		field TEXT NOT NULL,
+		fromValue TEXT NOT NULL DEFAULT '',
+		toValue TEXT NOT NULL DEFAULT '',
+		createdAt INTEGER NOT NULL
+	)
+}
+
+query indexActivity(): void {
+	CREATE INDEX IF NOT EXISTS activityByIssue ON activity (issueId)
+}
+
+// Whether this database has never held Favo's tables.
+query isEmpty(): Int[dyn] {
+	SELECT count(*) = 0 FROM sqlite_master WHERE type = 'table' AND name = 'projects'
+}
+
+// Creates whatever is missing; an existing database is left as it is.
+proc migrate(db: hive.sql.SqlConnection): Result<Bool, hive.sql.SqlError> {
+	steps := [
+		createProjects(), createMembers(), createIssues(), indexIssues(),
+		createComments(), indexComments(), createActivity(), indexActivity(),
+	]
+	for each step in steps {
+		if hive.sql.run(db, step) is Result.Error(why) {
+			return Result.Error(why)
+		}
+	}
+	return Result.Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+query allProjects(): model.Project[dyn] {
+	SELECT id, "key", name, description, color, issueSeq, createdAt FROM projects ORDER BY name
+}
+
+query insertProject(draft: model.ProjectDraft, now: Int): model.Project[dyn] {
+	INSERT INTO projects ("key", name, description, color, createdAt)
+	VALUES ({draft.key}, {draft.name}, {draft.description}, {draft.color}, {now})
+	RETURNING id, "key", name, description, color, issueSeq, createdAt
+}
+
+query updateProject(id: Int, draft: model.ProjectDraft): model.Project[dyn] {
+	UPDATE projects SET name = {draft.name}, description = {draft.description}, color = {draft.color}
+	WHERE id = {id}
+	RETURNING id, "key", name, description, color, issueSeq, createdAt
+}
+
+query deleteProject(id: Int): void {
+	DELETE FROM projects WHERE id = {id}
+}
+
+// Claims the project's next issue number. One statement, so two people
+// creating issues at once never get the same number.
+query nextNumber(projectId: Int): Int[dyn] {
+	UPDATE projects SET issueSeq = issueSeq + 1 WHERE id = {projectId} RETURNING issueSeq
+}
+
+// ---------------------------------------------------------------------------
+// The team
+// ---------------------------------------------------------------------------
+
+query allMembers(): model.Member[dyn] {
+	SELECT id, name, email, color FROM members ORDER BY name
+}
+
+query insertMember(draft: model.MemberDraft, now: Int): model.Member[dyn] {
+	INSERT INTO members (name, email, color, createdAt)
+	VALUES ({draft.name}, {draft.email}, {draft.color}, {now})
+	RETURNING id, name, email, color
+}
+
+query unassignMember(id: Int): void {
+	UPDATE issues SET assigneeId = 0 WHERE assigneeId = {id}
+}
+
+query deleteMember(id: Int): void {
+	DELETE FROM members WHERE id = {id}
+}
+
+// ---------------------------------------------------------------------------
+// Issues
+// ---------------------------------------------------------------------------
+
+query issuesOf(projectId: Int): model.Issue[dyn] {
+	SELECT id, projectId, number, title, description, kind, status, priority, assigneeId,
+		reporterId, points, labels, dueDate, position, createdAt, updatedAt, resolvedAt
+	FROM issues WHERE projectId = {projectId}
+	ORDER BY position, number
+}
+
+query issueById(id: Int): model.Issue[dyn] {
+	SELECT id, projectId, number, title, description, kind, status, priority, assigneeId,
+		reporterId, points, labels, dueDate, position, createdAt, updatedAt, resolvedAt
+	FROM issues WHERE id = {id}
+}
+
+// A new issue goes to the bottom of its column.
+query insertIssue(projectId: Int, number: Int, draft: model.IssueDraft, reporterId: Int, resolvedAt: Int, now: Int): Int[dyn] {
+	INSERT INTO issues (projectId, number, title, description, kind, status, priority, assigneeId,
+		reporterId, points, labels, dueDate, position, createdAt, updatedAt, resolvedAt)
+	VALUES ({projectId}, {number}, {draft.title}, {draft.description}, {draft.kind}, {draft.status},
+		{draft.priority}, {draft.assigneeId}, {reporterId}, {draft.points}, {draft.labels}, {draft.dueDate},
+		(SELECT COALESCE(MAX(position), -1) + 1 FROM issues WHERE projectId = {projectId} AND status = {draft.status}),
+		{now}, {now}, {resolvedAt})
+	RETURNING id
+}
+
+// An issue that changes column goes to the bottom of its new one.
+query updateIssue(id: Int, draft: model.IssueDraft, resolvedAt: Int, now: Int): void {
+	UPDATE issues SET
+		position = CASE WHEN status = {draft.status} THEN position ELSE
+			(SELECT COALESCE(MAX(other.position), -1) + 1 FROM issues other
+			 WHERE other.projectId = issues.projectId AND other.status = {draft.status}) END,
+		title = {draft.title}, description = {draft.description}, kind = {draft.kind},
+		status = {draft.status}, priority = {draft.priority}, assigneeId = {draft.assigneeId},
+		points = {draft.points}, labels = {draft.labels}, dueDate = {draft.dueDate},
+		resolvedAt = {resolvedAt}, updatedAt = {now}
+	WHERE id = {id}
+}
+
+query moveIssue(id: Int, move: model.Move, resolvedAt: Int, now: Int): void {
+	UPDATE issues SET status = {move.status}, resolvedAt = {resolvedAt}, updatedAt = {now} WHERE id = {id}
+}
+
+query placeIssue(id: Int, projectId: Int, position: Int): void {
+	UPDATE issues SET position = {position} WHERE id = {id} AND projectId = {projectId}
+}
+
+query deleteIssue(id: Int): void {
+	DELETE FROM issues WHERE id = {id}
+}
+
+// ---------------------------------------------------------------------------
+// Comments and history
+// ---------------------------------------------------------------------------
+
+query commentsOf(issueId: Int): model.Comment[dyn] {
+	SELECT id, issueId, authorId, body, createdAt FROM comments WHERE issueId = {issueId} ORDER BY id
+}
+
+query insertComment(issueId: Int, authorId: Int, draft: model.CommentDraft, now: Int): model.Comment[dyn] {
+	INSERT INTO comments (issueId, authorId, body, createdAt)
+	VALUES ({issueId}, {authorId}, {draft.body}, {now})
+	RETURNING id, issueId, authorId, body, createdAt
+}
+
+query activityOf(issueId: Int): model.Activity[dyn] {
+	SELECT id, issueId, actorId, field, fromValue, toValue, createdAt
+	FROM activity WHERE issueId = {issueId} ORDER BY id
+}
+
+query insertActivity(issueId: Int, actorId: Int, change: model.Change, now: Int): void {
+	INSERT INTO activity (issueId, actorId, field, fromValue, toValue, createdAt)
+	VALUES ({issueId}, {actorId}, {change.field}, {change.fromValue}, {change.toValue}, {now})
+}

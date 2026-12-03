@@ -1,0 +1,323 @@
+// What Favo tracks — projects, the people on the team, issues and what is said
+// about them — and the rules each of them keeps.
+//
+// The rules are laws. A law inside a type holds for every value of it: the
+// compiler proves it wherever one is built, and the JSON and SQL decoders refuse
+// a value that breaks it, so a request with an unknown status never reaches the
+// database and a corrupted row never reaches the browser.
+
+// ---------------------------------------------------------------------------
+// Vocabulary
+// ---------------------------------------------------------------------------
+
+func isStatus(status: Str): Bool {
+	return status == "todo" || status == "doing" || status == "review" || status == "done"
+}
+
+func isKind(kind: Str): Bool {
+	return kind == "task" || kind == "bug" || kind == "story" || kind == "epic"
+}
+
+func isPriority(priority: Str): Bool {
+	return priority == "lowest" || priority == "low" || priority == "medium" || priority == "high" || priority == "highest"
+}
+
+func hasText(text: Str): Bool {
+	return trim(text) != ""
+}
+
+// Two to six capitals or digits, opening with a capital: FAV, OPS, WEB2.
+func isProjectKey(key: Str): Bool {
+	return key is "{k is ([A-Z][A-Z0-9]{1,5})}"
+}
+
+// #RRGGBB.
+func isColor(color: Str): Bool {
+	return color is "#{hex is ([0-9a-fA-F]{6})}"
+}
+
+// A due date is a calendar day, YYYY-MM-DD, or nothing. Drafts are built from
+// literals in tests, and the law prover cannot follow a string pattern even on
+// text it knows, so this one is spelled with plain calls.
+func isDay(day: Str): Bool {
+	if day == "" {
+		return true
+	}
+	digits := replaceAll(day, "-", "")
+	return len(day) == 10 && len(digits) == 8
+		&& indexOf(day, "-") is Result.Ok(4)
+		&& indexOf(replaceFirst(day, "-", ""), "-") is Result.Ok(6)
+		&& indexOf(digits, "+") is Result.Error(_)
+		&& hive.conv.sti(digits) is Result.Ok(_)
+}
+
+// ---------------------------------------------------------------------------
+// Projects
+// ---------------------------------------------------------------------------
+
+func projectFields(key: Str, name: Str, description: Str, color: Str): Bool {
+	return isProjectKey(key) && hasText(name) && len(name) <= 80 && len(description) <= 2000 && isColor(color)
+}
+
+type Project {
+	id: Int
+	key: Str
+	name: Str
+	description: Str
+	color: Str
+	issueSeq: Int
+	createdAt: Int
+
+	law wellFormed(p: Project) {
+		assert projectFields(p.key, p.name, p.description, p.color) && p.issueSeq >= 0
+	}
+}
+
+// What the browser sends to create a project or change one. A project's key
+// names every issue in it, so an edit leaves the key alone.
+type ProjectDraft {
+	key: Str
+	name: Str
+	description: Str -- Default as "";
+	color: Str -- Default as "#E8A317";
+
+	law wellFormed(p: ProjectDraft) {
+		assert projectFields(p.key, p.name, p.description, p.color)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The team
+// ---------------------------------------------------------------------------
+
+type Member {
+	id: Int
+	name: Str
+	email: Str
+	color: Str
+
+	law wellFormed(m: Member) {
+		assert hasText(m.name) && isColor(m.color)
+	}
+}
+
+type MemberDraft {
+	name: Str
+	email: Str -- Default as "";
+	color: Str -- Default as "#3E63DD";
+
+	law wellFormed(m: MemberDraft) {
+		assert hasText(m.name) && len(m.name) <= 60 && len(m.email) <= 120 && isColor(m.color)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Issues
+// ---------------------------------------------------------------------------
+
+// Every field a person may set on an issue, checked in one place so an issue
+// and the draft that wrote it can never disagree about what is allowed.
+func issueFields(
+	title: Str,
+	description: Str,
+	kind: Str,
+	status: Str,
+	priority: Str,
+	assigneeId: Int,
+	points: Int,
+	labels: Str,
+	dueDate: Str,
+): Bool {
+	return hasText(title) && len(title) <= 200 && len(description) <= 20000
+		&& isKind(kind) && isStatus(status) && isPriority(priority)
+		&& assigneeId >= 0 && points >= 0 && points <= 100
+		&& len(labels) <= 300 && isDay(dueDate)
+}
+
+type Issue {
+	id: Int
+	projectId: Int
+	number: Int
+	title: Str
+	description: Str
+	kind: Str
+	status: Str
+	priority: Str
+	assigneeId: Int
+	reporterId: Int
+	points: Int
+	labels: Str
+	dueDate: Str
+	position: Int
+	createdAt: Int
+	updatedAt: Int
+	resolvedAt: Int
+
+	law wellFormed(i: Issue) {
+		assert issueFields(i.title, i.description, i.kind, i.status, i.priority, i.assigneeId, i.points, i.labels, i.dueDate)
+	}
+
+	// An issue carries a resolution date exactly while it is done.
+	law resolvedWhileDone(i: Issue) {
+		assert (i.status == "done") == (i.resolvedAt > 0)
+	}
+}
+
+// What the browser sends to create an issue, or to save one it has edited.
+type IssueDraft {
+	title: Str
+	description: Str -- Default as "";
+	kind: Str -- Default as "task";
+	status: Str -- Default as "todo";
+	priority: Str -- Default as "medium";
+	assigneeId: Int -- Default as 0;
+	points: Int -- Default as 0;
+	labels: Str -- Default as "";
+	dueDate: Str -- Default as "";
+
+	law wellFormed(d: IssueDraft) {
+		assert issueFields(d.title, d.description, d.kind, d.status, d.priority, d.assigneeId, d.points, d.labels, d.dueDate)
+	}
+}
+
+// A card dropped on the board: the column it landed in, and that column's
+// issues in their new order.
+type Move {
+	status: Str
+	order: Int[dyn]
+
+	law knownColumn(m: Move) {
+		assert isStatus(m.status)
+	}
+}
+
+// When an issue counts as resolved: from the moment it reaches done, for as
+// long as it stays there. Reopening it clears the date.
+func resolvedAt(previousStatus: Str, previousResolvedAt: Int, status: Str, now: Int): Int {
+	if status != "done" {
+		return 0
+	}
+	if previousStatus == "done" && previousResolvedAt > 0 {
+		return previousResolvedAt
+	}
+	return now
+}
+
+law resolvedExactlyWhileDone(previousStatus: Str, previousResolvedAt: Int, status: Str, now: Int) {
+	if now > 0 {
+		assert (status == "done") == (resolvedAt(previousStatus, previousResolvedAt, status, now) > 0)
+	}
+}
+
+law resolutionSurvivesAnEdit(issue: Issue, now: Int) {
+	if issue.status == "done" {
+		assert resolvedAt(issue.status, issue.resolvedAt, "done", now) == issue.resolvedAt
+	}
+}
+
+// ---------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------
+
+// One field an edit changed, as the activity feed shows it.
+type Change {
+	field: Str
+	fromValue: Str
+	toValue: Str
+}
+
+func changes(issue: Issue, draft: IssueDraft): Change[dyn] {
+	mut Change[dyn] found = []
+	if issue.title != draft.title {
+		append(found, Change("title", issue.title, draft.title))
+	}
+	if issue.status != draft.status {
+		append(found, Change("status", issue.status, draft.status))
+	}
+	if issue.priority != draft.priority {
+		append(found, Change("priority", issue.priority, draft.priority))
+	}
+	if issue.kind != draft.kind {
+		append(found, Change("kind", issue.kind, draft.kind))
+	}
+	if issue.assigneeId != draft.assigneeId {
+		append(found, Change("assignee", "{issue.assigneeId}", "{draft.assigneeId}"))
+	}
+	if issue.points != draft.points {
+		append(found, Change("points", "{issue.points}", "{draft.points}"))
+	}
+	if issue.dueDate != draft.dueDate {
+		append(found, Change("dueDate", issue.dueDate, draft.dueDate))
+	}
+	if issue.labels != draft.labels {
+		append(found, Change("labels", issue.labels, draft.labels))
+	}
+	if issue.description != draft.description {
+		append(found, Change("description", "", ""))
+	}
+	return found
+}
+
+// Saving an issue nobody touched writes nothing into its history.
+law anUntouchedIssueHasNoHistory(issue: Issue, draft: IssueDraft) {
+	if draft.title == issue.title && draft.description == issue.description && draft.kind == issue.kind
+		&& draft.status == issue.status && draft.priority == issue.priority
+		&& draft.assigneeId == issue.assigneeId && draft.points == issue.points
+		&& draft.labels == issue.labels && draft.dueDate == issue.dueDate {
+		assert len(changes(issue, draft)) == 0
+	}
+}
+
+// What dropping a card in a column writes into the issue's history: the
+// column it left, or nothing when it only changed places in the same one.
+func moveChanges(issue: Issue, move: Move): Change[dyn] {
+	mut Change[dyn] found = []
+	if issue.status != move.status {
+		append(found, Change("status", issue.status, move.status))
+	}
+	return found
+}
+
+law aMoveRecordsOnlyTheColumn(issue: Issue, move: Move) {
+	assert len(moveChanges(issue, move)) <= 1
+	if issue.status == move.status {
+		assert len(moveChanges(issue, move)) == 0
+	}
+}
+
+type Comment {
+	id: Int
+	issueId: Int
+	authorId: Int
+	body: Str
+	createdAt: Int
+
+	law saysSomething(c: Comment) {
+		assert hasText(c.body)
+	}
+}
+
+type CommentDraft {
+	body: Str
+
+	law saysSomething(c: CommentDraft) {
+		assert hasText(c.body) && len(c.body) <= 10000
+	}
+}
+
+type Activity {
+	id: Int
+	issueId: Int
+	actorId: Int
+	field: Str
+	fromValue: Str
+	toValue: Str
+	createdAt: Int
+}
+
+// Everything the issue panel shows, in one answer.
+type IssueDetail {
+	issue: Issue
+	comments: Comment[dyn]
+	activity: Activity[dyn]
+}

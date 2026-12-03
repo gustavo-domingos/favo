@@ -1,0 +1,369 @@
+// The HTTP front door: a JSON API under /api, and the web app for every other
+// path. Each request runs on a thread of its own and shares nothing but the
+// connection pool, so handlers are plain functions of the request.
+
+import ./model
+import ./store
+
+type Problem {
+	error: Str
+}
+
+type Bootstrap {
+	projects: model.Project[dyn]
+	members: model.Member[dyn]
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+proc route(db: hive.sql.SqlConnection, req: hive.net.HttpRequest): hive.net.HttpResponse {
+	path := pathOf(req.url)
+	actor := actorOf(req)
+	switch req.method, path {
+		"GET", "/api/bootstrap" { return bootstrap(db) }
+		"POST", "/api/projects" { return createProject(db, req.body) }
+		"PUT", "/api/projects/{id is ([0-9]+)}" { return editProject(db, idOf(id), req.body) }
+		"DELETE", "/api/projects/{id is ([0-9]+)}" { return removeProject(db, idOf(id)) }
+		"GET", "/api/projects/{id is ([0-9]+)}/issues" { return projectIssues(db, idOf(id)) }
+		"POST", "/api/projects/{id is ([0-9]+)}/issues" { return createIssue(db, idOf(id), actor, req.body) }
+		"GET", "/api/issues/{id is ([0-9]+)}" { return issueDetail(db, idOf(id)) }
+		"PUT", "/api/issues/{id is ([0-9]+)}" { return editIssue(db, idOf(id), actor, req.body) }
+		"DELETE", "/api/issues/{id is ([0-9]+)}" { return removeIssue(db, idOf(id)) }
+		"POST", "/api/issues/{id is ([0-9]+)}/move" { return moveIssue(db, idOf(id), actor, req.body) }
+		"POST", "/api/issues/{id is ([0-9]+)}/comments" { return addComment(db, idOf(id), actor, req.body) }
+		"POST", "/api/members" { return addMember(db, req.body) }
+		"DELETE", "/api/members/{id is ([0-9]+)}" { return removeMember(db, idOf(id)) }
+		"GET", _ { return page(path) }
+		_, _ { return problem(404, "Rota não encontrada.") }
+	}
+}
+
+// The path without its query string.
+func pathOf(url: Str): Str {
+	if split(url, "?") is [path, ...rest] {
+		return path
+	}
+	return url
+}
+
+func idOf(text: Str): Int {
+	if hive.conv.sti(text) is Result.Ok(n) {
+		return n
+	}
+	return 0
+}
+
+// Who is acting: the team member the browser has chosen, or 0 for nobody.
+func actorOf(req: hive.net.HttpRequest): Int {
+	if row(req.headers, "X-Member") is [_, value] {
+		return idOf(value)
+	}
+	return 0
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+// ---------------------------------------------------------------------------
+
+func answer(status: Int, body: Str): hive.net.HttpResponse {
+	return hive.net.HttpResponse(status, [
+		["Content-Type", "application/json; charset=utf-8"],
+		["Cache-Control", "no-store"],
+		["X-Content-Type-Options", "nosniff"],
+	], body)
+}
+
+func ok(body: Str): hive.net.HttpResponse {
+	return answer(200, body)
+}
+
+func problem(status: Int, message: Str): hive.net.HttpResponse {
+	return answer(status, encode(Problem(message), hive.json.codec()))
+}
+
+// The client learns that the request was malformed and where; the details of
+// a database failure stay in the log.
+func invalid(why: hive.json.JsonError): hive.net.HttpResponse {
+	return problem(422, "Dados inválidos em {why.path}: esperado {why.expected}.")
+}
+
+func failed(why: hive.sql.SqlError): hive.net.HttpResponse {
+	echo "favo: database: {why.message}"
+	return problem(500, "Não foi possível salvar. Tente de novo em instantes.")
+}
+
+func one(rows: T[dyn], missing: Str): hive.net.HttpResponse {
+	if rows is [found] {
+		return ok(encode(found, hive.json.codec()))
+	}
+	return problem(404, missing)
+}
+
+// ---------------------------------------------------------------------------
+// Projects and the team
+// ---------------------------------------------------------------------------
+
+func bootstrap(db: hive.sql.SqlConnection): hive.net.HttpResponse {
+	Result.Ok(projects) := hive.sql.run(db, store.allProjects()) else {
+		Result.Error(why) { return failed(why) }
+	}
+	Result.Ok(members) := hive.sql.run(db, store.allMembers()) else {
+		Result.Error(why) { return failed(why) }
+	}
+	return ok(encode(Bootstrap(projects, members), hive.json.codec()))
+}
+
+func createProject(db: hive.sql.SqlConnection, body: Str): hive.net.HttpResponse {
+	Result.Ok(draft) := model.ProjectDraft.decode(body, hive.json.codec()) else {
+		Result.Error(why) { return invalid(why) }
+	}
+	created := hive.sql.run(db, store.insertProject(draft, hive.time.now()))
+	if created is Result.Error(why) && indexOf(why.message, "UNIQUE") is Result.Ok(_) {
+		return problem(409, "Já existe um projeto com a chave {draft.key}.")
+	}
+	Result.Ok(rows) := created else {
+		Result.Error(why) { return failed(why) }
+	}
+	return one(rows, "Projeto não encontrado.")
+}
+
+func editProject(db: hive.sql.SqlConnection, id: Int, body: Str): hive.net.HttpResponse {
+	Result.Ok(draft) := model.ProjectDraft.decode(body, hive.json.codec()) else {
+		Result.Error(why) { return invalid(why) }
+	}
+	Result.Ok(rows) := hive.sql.run(db, store.updateProject(id, draft)) else {
+		Result.Error(why) { return failed(why) }
+	}
+	return one(rows, "Projeto não encontrado.")
+}
+
+func removeProject(db: hive.sql.SqlConnection, id: Int): hive.net.HttpResponse {
+	return removed(hive.sql.run(db, store.deleteProject(id)), "Projeto não encontrado.")
+}
+
+func addMember(db: hive.sql.SqlConnection, body: Str): hive.net.HttpResponse {
+	Result.Ok(draft) := model.MemberDraft.decode(body, hive.json.codec()) else {
+		Result.Error(why) { return invalid(why) }
+	}
+	Result.Ok(rows) := hive.sql.run(db, store.insertMember(draft, hive.time.now())) else {
+		Result.Error(why) { return failed(why) }
+	}
+	return one(rows, "Pessoa não encontrada.")
+}
+
+// Their issues stay, unassigned.
+func removeMember(db: hive.sql.SqlConnection, id: Int): hive.net.HttpResponse {
+	if hive.sql.run(db, store.unassignMember(id)) is Result.Error(why) {
+		return failed(why)
+	}
+	return removed(hive.sql.run(db, store.deleteMember(id)), "Pessoa não encontrada.")
+}
+
+func removed(result: Result<Int, hive.sql.SqlError>, missing: Str): hive.net.HttpResponse {
+	Result.Ok(count) := result else {
+		Result.Error(why) { return failed(why) }
+	}
+	if count == 0 {
+		return problem(404, missing)
+	}
+	return answer(204, "")
+}
+
+// ---------------------------------------------------------------------------
+// Issues
+// ---------------------------------------------------------------------------
+
+func projectIssues(db: hive.sql.SqlConnection, projectId: Int): hive.net.HttpResponse {
+	Result.Ok(issues) := hive.sql.run(db, store.issuesOf(projectId)) else {
+		Result.Error(why) { return failed(why) }
+	}
+	return ok(encode(issues, hive.json.codec()))
+}
+
+func issueDetail(db: hive.sql.SqlConnection, id: Int): hive.net.HttpResponse {
+	Result.Ok(found) := hive.sql.run(db, store.issueById(id)) else {
+		Result.Error(why) { return failed(why) }
+	}
+	Result.Ok(comments) := hive.sql.run(db, store.commentsOf(id)) else {
+		Result.Error(why) { return failed(why) }
+	}
+	Result.Ok(activity) := hive.sql.run(db, store.activityOf(id)) else {
+		Result.Error(why) { return failed(why) }
+	}
+	if found is [issue] {
+		return ok(encode(model.IssueDetail(issue, comments, activity), hive.json.codec()))
+	}
+	return problem(404, "Issue não encontrada.")
+}
+
+func createIssue(db: hive.sql.SqlConnection, projectId: Int, actor: Int, body: Str): hive.net.HttpResponse {
+	Result.Ok(draft) := model.IssueDraft.decode(body, hive.json.codec()) else {
+		Result.Error(why) { return invalid(why) }
+	}
+	Result.Ok(ids) := fileIssue(db, projectId, draft, actor) else {
+		Result.Error(why) { return failed(why) }
+	}
+	if ids is [id] {
+		return fetched(db, id)
+	}
+	return problem(404, "Projeto não encontrado.")
+}
+
+// Files a new issue in a project: claims its number, writes it, and opens its
+// history. No id comes back when the project does not exist.
+func fileIssue(db: hive.sql.SqlConnection, projectId: Int, draft: model.IssueDraft, actor: Int): Result<Int[dyn], hive.sql.SqlError> {
+	Result.Ok(numbers) := hive.sql.run(db, store.nextNumber(projectId)) else {
+		Result.Error(why) { return Result.Error(why) }
+	}
+	mut Int[dyn] filed = []
+	for each number in numbers {
+		now := hive.time.now()
+		resolved := model.resolvedAt("", 0, draft.status, now)
+		Result.Ok(ids) := hive.sql.run(db, store.insertIssue(projectId, number, draft, actor, resolved, now)) else {
+			Result.Error(why) { return Result.Error(why) }
+		}
+		for each id in ids {
+			record(db, id, actor, model.Change("created", "", ""), now)
+			append(filed, id)
+		}
+	}
+	return Result.Ok(filed)
+}
+
+func editIssue(db: hive.sql.SqlConnection, id: Int, actor: Int, body: Str): hive.net.HttpResponse {
+	Result.Ok(draft) := model.IssueDraft.decode(body, hive.json.codec()) else {
+		Result.Error(why) { return invalid(why) }
+	}
+	Result.Ok(found) := hive.sql.run(db, store.issueById(id)) else {
+		Result.Error(why) { return failed(why) }
+	}
+	if found is [issue] {
+		return save(db, issue, draft, actor)
+	}
+	return problem(404, "Issue não encontrada.")
+}
+
+// A card dropped on the board: it takes its new column, and that column takes
+// the order the board shows.
+func moveIssue(db: hive.sql.SqlConnection, id: Int, actor: Int, body: Str): hive.net.HttpResponse {
+	Result.Ok(move) := model.Move.decode(body, hive.json.codec()) else {
+		Result.Error(why) { return invalid(why) }
+	}
+	Result.Ok(found) := hive.sql.run(db, store.issueById(id)) else {
+		Result.Error(why) { return failed(why) }
+	}
+	if found is [issue] {
+		now := hive.time.now()
+		resolved := model.resolvedAt(issue.status, issue.resolvedAt, move.status, now)
+		if hive.sql.run(db, store.moveIssue(issue.id, move, resolved, now)) is Result.Error(why) {
+			return failed(why)
+		}
+		for each change in model.moveChanges(issue, move) {
+			record(db, issue.id, actor, change, now)
+		}
+		for i := 0; i < len(move.order); i++ {
+			if hive.sql.run(db, store.placeIssue(move.order[i], issue.projectId, i)) is Result.Error(why) {
+				return failed(why)
+			}
+		}
+		return fetched(db, issue.id)
+	}
+	return problem(404, "Issue não encontrada.")
+}
+
+func save(db: hive.sql.SqlConnection, issue: model.Issue, draft: model.IssueDraft, actor: Int): hive.net.HttpResponse {
+	now := hive.time.now()
+	resolved := model.resolvedAt(issue.status, issue.resolvedAt, draft.status, now)
+	if hive.sql.run(db, store.updateIssue(issue.id, draft, resolved, now)) is Result.Error(why) {
+		return failed(why)
+	}
+	for each change in model.changes(issue, draft) {
+		record(db, issue.id, actor, change, now)
+	}
+	return fetched(db, issue.id)
+}
+
+// History is a courtesy: a line that fails to write is logged, and the edit
+// it describes still stands.
+func record(db: hive.sql.SqlConnection, issueId: Int, actor: Int, change: model.Change, now: Int): void {
+	if hive.sql.run(db, store.insertActivity(issueId, actor, change, now)) is Result.Error(why) {
+		echo "favo: history of issue {issueId}: {why.message}"
+	}
+}
+
+func fetched(db: hive.sql.SqlConnection, id: Int): hive.net.HttpResponse {
+	Result.Ok(rows) := hive.sql.run(db, store.issueById(id)) else {
+		Result.Error(why) { return failed(why) }
+	}
+	return one(rows, "Issue não encontrada.")
+}
+
+func removeIssue(db: hive.sql.SqlConnection, id: Int): hive.net.HttpResponse {
+	return removed(hive.sql.run(db, store.deleteIssue(id)), "Issue não encontrada.")
+}
+
+func addComment(db: hive.sql.SqlConnection, issueId: Int, actor: Int, body: Str): hive.net.HttpResponse {
+	Result.Ok(draft) := model.CommentDraft.decode(body, hive.json.codec()) else {
+		Result.Error(why) { return invalid(why) }
+	}
+	Result.Ok(found) := hive.sql.run(db, store.issueById(issueId)) else {
+		Result.Error(why) { return failed(why) }
+	}
+	if len(found) == 0 {
+		return problem(404, "Issue não encontrada.")
+	}
+	Result.Ok(rows) := hive.sql.run(db, store.insertComment(issueId, actor, draft, hive.time.now())) else {
+		Result.Error(why) { return failed(why) }
+	}
+	return one(rows, "Comentário não encontrado.")
+}
+
+// ---------------------------------------------------------------------------
+// The web app
+// ---------------------------------------------------------------------------
+
+// Files the app is made of are built into the executable from assets/. Any
+// other path is a page of the app, which routes itself in the browser.
+func page(path: Str): hive.net.HttpResponse {
+	if path is "/api/{rest}" {
+		return problem(404, "Rota não encontrada.")
+	}
+	name := assetName(path)
+	Result.Ok(body) := hive.file.asset(name) else {
+		Result.Error(why) {
+			return hive.net.HttpResponse(404, [["Content-Type", "text/plain; charset=utf-8"]], "Não encontrado.")
+		}
+	}
+	return hive.net.HttpResponse(200, [
+		["Content-Type", contentType(name)],
+		["Cache-Control", "no-cache"],
+		["X-Content-Type-Options", "nosniff"],
+		["X-Frame-Options", "DENY"],
+		["Referrer-Policy", "same-origin"],
+		["Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"],
+	], body)
+}
+
+func assetName(path: Str): Str {
+	if path is "/{file is ([a-z0-9-]+[.](js|css|svg|png|ico|webmanifest))}" {
+		return file
+	}
+	return "index.html"
+}
+
+func contentType(name: Str): Str {
+	if name is "{base}.js" {
+		return "text/javascript; charset=utf-8"
+	} else if name is "{base}.css" {
+		return "text/css; charset=utf-8"
+	} else if name is "{base}.svg" {
+		return "image/svg+xml"
+	} else if name is "{base}.png" {
+		return "image/png"
+	} else if name is "{base}.webmanifest" {
+		return "application/manifest+json"
+	}
+	return "text/html; charset=utf-8"
+}

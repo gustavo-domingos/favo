@@ -1,0 +1,46 @@
+// Favo — a team's issue tracker, written in Hive.
+//
+//   hive run main.hive      then open http://localhost:4747
+//
+// Settings come from the environment, or from a .env beside the program:
+//
+//   PORT      the port to listen on          4747
+//   FAVO_DB   the SQLite file to keep data   favo.db
+
+import ./src/api
+import ./src/seed
+import ./src/store
+
+func setting(name: Str, fallback: Str): Str {
+	if hive.env.get(name) is Result.Ok(value) && trim(value) != "" {
+		return trim(value)
+	}
+	return fallback
+}
+
+proc main(): void {
+	Result.Ok(port) := hive.conv.sti(setting("PORT", "4747")) else {
+		Result.Error(why) { panic "PORT precisa ser um número: {why.message}" }
+	}
+	file := setting("FAVO_DB", "favo.db")
+	pragmas := "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	Result.Ok(db) := hive.sql.pool(hive.sql.DatabaseDriver.SQLite(), "file:{file}?{pragmas}", 8, 4) else {
+		Result.Error(why) { panic "não foi possível abrir {file}: {why.message}" }
+	}
+
+	Result.Ok(fresh) := hive.sql.run(db, store.isEmpty()) else {
+		Result.Error(why) { panic "não foi possível ler {file}: {why.message}" }
+	}
+	if store.migrate(db) is Result.Error(why) {
+		panic "não foi possível preparar {file}: {why.message}"
+	}
+	if fresh is [1] {
+		if seed.plant(db) is Result.Error(why) {
+			panic "não foi possível criar o projeto de exemplo: {why}"
+		}
+		echo "Banco novo em {file}, com um projeto de exemplo."
+	}
+
+	echo "Favo pronto em http://localhost:{port}"
+	hive.net.httpServe(port, api.route(db, _))
+}

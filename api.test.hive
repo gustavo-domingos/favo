@@ -1,0 +1,187 @@
+// The API end to end: each test gets its own in-memory database and talks to
+// `route` exactly as the HTTP server does, one request at a time.
+
+import ./src/api
+import ./src/model
+import ./src/seed
+import ./src/store
+
+proc freshDb(name: Str): hive.sql.SqlConnection {
+	opened := hive.sql.pool(
+		hive.sql.DatabaseDriver.SQLite(),
+		"file:{name}?mode=memory&cache=shared&_pragma=foreign_keys(1)",
+		4,
+		1,
+	)
+	if opened is Result.Ok(db) {
+		if store.migrate(db) is Result.Error(why) {
+			panic why
+		}
+		return db
+	} else if opened is Result.Error(why) {
+		panic why
+	}
+}
+
+proc send(db: hive.sql.SqlConnection, method: Str, url: Str, body: Str): hive.net.HttpResponse {
+	return api.route(db, hive.net.HttpRequest(method, url, [["X-Member", "1"]], body))
+}
+
+proc projectIn(db: hive.sql.SqlConnection, key: Str): model.Project {
+	answer := send(db, "POST", "/api/projects", "\{\"key\": \"{key}\", \"name\": \"Site\"}")
+	if model.Project.decode(answer.body, hive.json.codec()) is Result.Ok(project) {
+		return project
+	}
+	panic answer.body
+}
+
+proc issueIn(db: hive.sql.SqlConnection, project: model.Project, body: Str): model.Issue {
+	answer := send(db, "POST", "/api/projects/{project.id}/issues", body)
+	if model.Issue.decode(answer.body, hive.json.codec()) is Result.Ok(issue) {
+		return issue
+	}
+	panic answer.body
+}
+
+test "a new project is listed with its key" {
+	db := freshDb("project-listed")
+	project := projectIn(db, "WEB")
+	answer := send(db, "GET", "/api/bootstrap", "")
+	assert project.key == "WEB" && project.issueSeq == 0
+	assert answer.status == 200
+	assert indexOf(answer.body, "\"key\":\"WEB\"") is Result.Ok(_)
+}
+
+test "a project key is used once" {
+	db := freshDb("project-key-once")
+	_ := projectIn(db, "WEB")
+	answer := send(db, "POST", "/api/projects", "\{\"key\": \"WEB\", \"name\": \"Outro\"}")
+	assert answer.status == 409
+}
+
+test "a project key in lower case is refused" {
+	db := freshDb("project-key-case")
+	answer := send(db, "POST", "/api/projects", "\{\"key\": \"web\", \"name\": \"Site\"}")
+	assert answer.status == 422
+}
+
+test "issues in a project are numbered one after another" {
+	db := freshDb("issues-numbered")
+	project := projectIn(db, "WEB")
+	first := issueIn(db, project, "\{\"title\": \"Primeira\"}")
+	second := issueIn(db, project, "\{\"title\": \"Segunda\", \"kind\": \"bug\"}")
+	assert first.number == 1 && second.number == 2
+	assert first.status == "todo" && second.kind == "bug"
+	assert first.reporterId == 1
+}
+
+test "an issue in an unknown project is not created" {
+	db := freshDb("issue-unknown-project")
+	answer := send(db, "POST", "/api/projects/99/issues", "\{\"title\": \"Perdida\"}")
+	assert answer.status == 404
+}
+
+test "an issue with an unknown status is refused" {
+	db := freshDb("issue-unknown-status")
+	project := projectIn(db, "WEB")
+	issue := issueIn(db, project, "\{\"title\": \"Uma\"}")
+	answer := send(db, "PUT", "/api/issues/{issue.id}", "\{\"title\": \"Uma\", \"status\": \"limbo\"}")
+	assert answer.status == 422
+}
+
+test "moving an issue to done resolves it and writes its history" {
+	db := freshDb("move-to-done")
+	project := projectIn(db, "WEB")
+	issue := issueIn(db, project, "\{\"title\": \"Entregar\"}")
+	moved := send(db, "POST", "/api/issues/{issue.id}/move", "\{\"status\": \"done\", \"order\": [{issue.id}]}")
+	mut Int resolvedAt = 0
+	if model.Issue.decode(moved.body, hive.json.codec()) is Result.Ok(after) {
+		resolvedAt = after.resolvedAt
+	}
+	assert moved.status == 200
+	assert resolvedAt > 0
+
+	detail := send(db, "GET", "/api/issues/{issue.id}", "")
+	mut Str[dyn] history = []
+	if model.IssueDetail.decode(detail.body, hive.json.codec()) is Result.Ok(found) {
+		for each line in found.activity {
+			append(history, "{line.field}:{line.toValue}")
+		}
+	}
+	assert join(history, ",") == "created:,status:done"
+}
+
+test "reopening an issue clears its resolution" {
+	db := freshDb("reopen")
+	project := projectIn(db, "WEB")
+	issue := issueIn(db, project, "\{\"title\": \"Pronta\", \"status\": \"done\"}")
+	reopened := send(db, "PUT", "/api/issues/{issue.id}", "\{\"title\": \"Pronta\", \"status\": \"doing\"}")
+	mut Int resolvedAt = -1
+	if model.Issue.decode(reopened.body, hive.json.codec()) is Result.Ok(after) {
+		resolvedAt = after.resolvedAt
+	}
+	assert issue.resolvedAt > 0
+	assert resolvedAt == 0
+}
+
+test "a blank comment is refused and a real one is kept" {
+	db := freshDb("comments")
+	project := projectIn(db, "WEB")
+	issue := issueIn(db, project, "\{\"title\": \"Discutir\"}")
+	blank := send(db, "POST", "/api/issues/{issue.id}/comments", "\{\"body\": \"   \"}")
+	kept := send(db, "POST", "/api/issues/{issue.id}/comments", "\{\"body\": \"Vou pegar esta.\"}")
+	assert blank.status == 422
+	assert kept.status == 200
+}
+
+test "removing someone leaves their issues unassigned" {
+	db := freshDb("remove-member")
+	added := send(db, "POST", "/api/members", "\{\"name\": \"Joana\"}")
+	mut Int memberId = 0
+	if model.Member.decode(added.body, hive.json.codec()) is Result.Ok(m) {
+		memberId = m.id
+	}
+	project := projectIn(db, "WEB")
+	issue := issueIn(db, project, "\{\"title\": \"Dela\", \"assigneeId\": {memberId}}")
+	removed := send(db, "DELETE", "/api/members/{memberId}", "")
+	assert issue.assigneeId == memberId && memberId > 0
+	assert removed.status == 204
+	if hive.sql.run(db, store.issueById(issue.id)) is Result.Ok([after]) {
+		assert after.assigneeId == 0
+	}
+}
+
+test "deleting a project deletes its issues" {
+	db := freshDb("delete-project")
+	project := projectIn(db, "WEB")
+	_ := issueIn(db, project, "\{\"title\": \"Vai junto\"}")
+	deleted := send(db, "DELETE", "/api/projects/{project.id}", "")
+	issues := send(db, "GET", "/api/projects/{project.id}/issues", "")
+	assert deleted.status == 204
+	assert issues.body == "[]"
+}
+
+test "an unknown API route is a 404 and app paths get the page" {
+	db := freshDb("routes")
+	missing := send(db, "GET", "/api/nothing", "")
+	page := send(db, "GET", "/p/WEB/lista?issue=WEB-1", "")
+	assert missing.status == 404
+	assert page.status == 200
+	assert indexOf(page.body, "<div id=\"app\"") is Result.Ok(_)
+}
+
+test "the demo plants a team and a working board" {
+	db := freshDb("demo")
+	assert seed.plant(db) is Result.Ok(true)
+	mut Int issues = 0
+	mut Int people = 0
+	if hive.sql.run(db, store.allProjects()) is Result.Ok([project]) {
+		if hive.sql.run(db, store.issuesOf(project.id)) is Result.Ok(found) {
+			issues = len(found)
+		}
+	}
+	if hive.sql.run(db, store.allMembers()) is Result.Ok(found) {
+		people = len(found)
+	}
+	assert issues == 13 && people == 4
+}

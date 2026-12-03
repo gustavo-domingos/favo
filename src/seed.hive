@@ -1,0 +1,60 @@
+// A demo team and project, planted once in a brand-new database so the first
+// thing anybody sees is a board at work rather than an empty page. It is read
+// from assets/demo.json and goes through the same decoders, laws and queries
+// as anything the browser sends.
+
+import ./api
+import ./model
+import ./store
+
+type DemoIssue {
+	reporterId: Int
+	draft: model.IssueDraft
+}
+
+type Demo {
+	members: model.MemberDraft[dyn]
+	project: model.ProjectDraft
+	issues: DemoIssue[dyn]
+}
+
+func dayAfter(now: Int, days: Int): Str {
+	return hive.time.format(now + days * 86400000, "%Y-%m-%d")
+}
+
+// demo.json writes due dates as "in3" or "in-2", days from today, so the demo
+// never goes stale.
+func dated(text: Str, now: Int): Str {
+	mut out := text
+	for days := -7; days <= 21; days++ {
+		out = replaceAll(out, "\"in{days}\"", "\"{dayAfter(now, days)}\"")
+	}
+	return out
+}
+
+// Members are inserted first into the fresh tables, so the ids demo.json uses
+// for assignees and reporters are theirs.
+proc plant(db: hive.sql.SqlConnection): Result<Bool, Str> {
+	Result.Ok(text) := hive.file.asset("demo.json") else {
+		Result.Error(why) { return Result.Error(why.message) }
+	}
+	Result.Ok(demo) := Demo.decode(dated(text, hive.time.now()), hive.json.codec()) else {
+		Result.Error(why) { return Result.Error("demo.json, {why.path}: expected {why.expected}") }
+	}
+	for each member in demo.members {
+		if hive.sql.run(db, store.insertMember(member, hive.time.now())) is Result.Error(why) {
+			return Result.Error(why.message)
+		}
+	}
+	Result.Ok(projects) := hive.sql.run(db, store.insertProject(demo.project, hive.time.now())) else {
+		Result.Error(why) { return Result.Error(why.message) }
+	}
+	for each project in projects {
+		for each issue in demo.issues {
+			if api.fileIssue(db, project.id, issue.draft, issue.reporterId) is Result.Error(why) {
+				return Result.Error(why.message)
+			}
+		}
+	}
+	return Result.Ok(true)
+}

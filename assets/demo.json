@@ -1,0 +1,29 @@
+{
+  "members": [
+    { "name": "Ana Souza", "email": "ana@exemplo.com", "color": "#E5484D" },
+    { "name": "Bruno Lima", "email": "bruno@exemplo.com", "color": "#3E63DD" },
+    { "name": "Carla Mendes", "email": "carla@exemplo.com", "color": "#12A594" },
+    { "name": "Diego Rocha", "email": "diego@exemplo.com", "color": "#8E4EC6" }
+  ],
+  "project": {
+    "key": "LOJA",
+    "name": "Loja Online",
+    "description": "Site e checkout da loja: catálogo, carrinho, pagamentos e entregas.",
+    "color": "#E8A317"
+  },
+  "issues": [
+    { "reporterId": 1, "draft": { "title": "Checkout em uma única página", "kind": "epic", "status": "todo", "priority": "high", "assigneeId": 1, "points": 13, "labels": "checkout", "description": "Juntar endereço, frete e pagamento em uma tela só.\n\n- Reduzir o abandono no checkout\n- Manter o carrinho visível ao lado\n- Validar campos enquanto a pessoa digita" } },
+    { "reporterId": 3, "draft": { "title": "Página de devolução retorna erro 500 para pedidos antigos", "kind": "bug", "status": "todo", "priority": "high", "assigneeId": 4, "points": 3, "labels": "pedidos", "dueDate": "in2", "description": "Pedidos feitos antes da migração de março não têm o campo `shippedAt`.\n\nPassos: abrir **Meus pedidos**, escolher um pedido de fevereiro, clicar em *Devolver*." } },
+    { "reporterId": 2, "draft": { "title": "Filtro por faixa de preço na busca", "kind": "story", "status": "todo", "priority": "medium", "assigneeId": 2, "points": 5, "labels": "busca,frontend", "description": "Como cliente, quero filtrar a busca por faixa de preço para achar o que cabe no meu orçamento." } },
+    { "reporterId": 1, "draft": { "title": "Avisar o cliente por e-mail quando o pedido sair para entrega", "kind": "story", "status": "todo", "priority": "medium", "assigneeId": 3, "points": 3, "labels": "notificações", "dueDate": "in9" } },
+    { "reporterId": 4, "draft": { "title": "Migrar imagens de produto para o CDN", "kind": "task", "status": "todo", "priority": "low", "points": 2, "labels": "infra,performance" } },
+    { "reporterId": 2, "draft": { "title": "Pagamento via Pix", "kind": "story", "status": "doing", "priority": "highest", "assigneeId": 1, "points": 8, "labels": "pagamentos", "dueDate": "in4", "description": "Gerar QR Code na confirmação do pedido e baixar o pagamento pelo webhook do banco." } },
+    { "reporterId": 3, "draft": { "title": "Cupom de desconto aplicado duas vezes no carrinho", "kind": "bug", "status": "doing", "priority": "highest", "assigneeId": 2, "points": 2, "labels": "carrinho", "dueDate": "in-1", "description": "Acontece quando a pessoa atualiza a página logo depois de aplicar o cupom." } },
+    { "reporterId": 1, "draft": { "title": "Revisar textos da página de frete", "kind": "task", "status": "doing", "priority": "lowest", "assigneeId": 3, "points": 1, "labels": "conteúdo" } },
+    { "reporterId": 4, "draft": { "title": "Cache do catálogo com invalidação por produto", "kind": "task", "status": "review", "priority": "medium", "assigneeId": 4, "points": 5, "labels": "performance", "dueDate": "in6" } },
+    { "reporterId": 1, "draft": { "title": "Entrar com conta Google", "kind": "story", "status": "review", "priority": "medium", "assigneeId": 2, "points": 3, "labels": "auth" } },
+    { "reporterId": 4, "draft": { "title": "Pipeline de deploy com aprovação manual", "kind": "task", "status": "done", "priority": "medium", "assigneeId": 4, "points": 3, "labels": "infra" } },
+    { "reporterId": 3, "draft": { "title": "Layout do carrinho quebrado no iPhone SE", "kind": "bug", "status": "done", "priority": "high", "assigneeId": 3, "points": 1, "labels": "mobile,carrinho" } },
+    { "reporterId": 2, "draft": { "title": "Cadastro com validação de CPF", "kind": "story", "status": "done", "priority": "medium", "assigneeId": 1, "points": 5, "labels": "cadastro" } }
+  ]
+}
